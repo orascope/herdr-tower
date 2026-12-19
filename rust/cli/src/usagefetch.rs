@@ -364,12 +364,9 @@ const KEYCHAIN_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 fn keychain_kept(now: OffsetDateTime) -> Option<Value> {
     static KEPT: std::sync::Mutex<Option<Kept>> = std::sync::Mutex::new(None);
     let mut kept = KEPT.lock().unwrap_or_else(|p| p.into_inner());
-    kept_or_read(
-        &mut kept,
-        std::time::Instant::now(),
-        now,
-        keychain_credentials,
-    )
+    kept_or_read(&mut kept, std::time::Instant::now(), now, || {
+        keychain_credentials(now)
+    })
 }
 
 /// A keychain reading: when it was taken, what it said, and whether its
@@ -403,15 +400,33 @@ fn kept_or_read(
     value
 }
 
+/// The keychain can hold more than one `Claude Code-credentials` entry: one
+/// under the user's account name, which claude keeps refreshing, and an
+/// older one under another account (`unknown`) left from an earlier login.
+/// Asked by service alone, `security` answers with whichever it finds first,
+/// and that was the stale one: the board said "no current claude login"
+/// while claude was signed in. So the user's own entry is read too, and the
+/// current one of the two is used, the user's on a tie.
 #[cfg(target_os = "macos")]
-fn keychain_credentials() -> Option<Value> {
-    let out = std::process::Command::new("/usr/bin/security")
-        .args([
-            "find-generic-password",
-            "-s",
-            "Claude Code-credentials",
-            "-w",
-        ])
+fn keychain_credentials(now: OffsetDateTime) -> Option<Value> {
+    let own = std::env::var("USER")
+        .ok()
+        .filter(|u| !u.is_empty())
+        .and_then(|u| keychain_entry(Some(&u)));
+    pick_credentials(own, keychain_entry(None), now)
+}
+
+/// One `Claude Code-credentials` entry: the one under `account`, or the
+/// first `security` finds when no account is named.
+#[cfg(target_os = "macos")]
+fn keychain_entry(account: Option<&str>) -> Option<Value> {
+    let mut cmd = std::process::Command::new("/usr/bin/security");
+    cmd.args(["find-generic-password", "-s", "Claude Code-credentials"]);
+    if let Some(a) = account {
+        cmd.args(["-a", a]);
+    }
+    let out = cmd
+        .arg("-w")
         .stdin(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .output()
@@ -423,7 +438,7 @@ fn keychain_credentials() -> Option<Value> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_credentials() -> Option<Value> {
+fn keychain_credentials(_now: OffsetDateTime) -> Option<Value> {
     None
 }
 
@@ -871,6 +886,43 @@ mod tests {
         // Neither current: still something to read the plan from.
         assert!(pick_credentials(Some(stale), None, now).is_some());
         assert_eq!(pick_credentials(None, None, now), None);
+    }
+
+    /// Two keychain entries for claude: the user's own, refreshed, and a
+    /// stale one under another account that `security` found first. The
+    /// current one is read whichever order they come in; with neither
+    /// current, the user's own.
+    #[test]
+    fn a_stale_keychain_entry_does_not_hide_the_current_login() {
+        let now = at(1_000);
+        let (future, past) = (10_000_000, 1);
+        let own = creds("own", future, "default_claude_max_20x");
+        let stale = creds("stale", past, "default_claude_max_20x");
+        let token = |v: Option<Value>| v.unwrap()["claudeAiOauth"]["accessToken"].clone();
+        assert_eq!(
+            token(pick_credentials(
+                Some(own.clone()),
+                Some(stale.clone()),
+                now
+            )),
+            "own"
+        );
+        // The user's entry gone stale and the other refreshed: the other.
+        let own_stale = creds("own-stale", past, "default_claude_max_20x");
+        assert_eq!(
+            token(pick_credentials(Some(own_stale.clone()), Some(own), now)),
+            "own"
+        );
+        // No entry under the user's name: the one found by service.
+        assert_eq!(
+            token(pick_credentials(None, Some(stale.clone()), now)),
+            "stale"
+        );
+        // Neither current: the user's own, for the plan and account.
+        assert_eq!(
+            token(pick_credentials(Some(own_stale), Some(stale), now)),
+            "own-stale"
+        );
     }
 
     /// A kept answer belongs to the login it was fetched for: another login
