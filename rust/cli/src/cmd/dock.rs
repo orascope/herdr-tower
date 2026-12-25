@@ -1027,9 +1027,16 @@ pub fn run_dock(args: &[String]) -> Result<()> {
     // A new PowerShell tab is still starting when it is created, and a Ctrl+C
     // that reaches it before its prompt ends the shell — the tab closes and
     // the tower never arrives. Its prompt on screen is the sign it reads.
+    //
+    // 🚨 And on Windows the line is cleared with Esc, not Ctrl+C. Ctrl+C is a
+    // console signal there, handled apart from the keys typed after it; on a
+    // busy machine (2026-12-10, dragonfly) four launches in a row never reached
+    // PowerShell's history — the generated line was gone before Enter. Esc is
+    // PSReadLine's RevertLine: an ordinary key, read in order with the line
+    // that follows, that clears multiline input too.
     #[cfg(windows)]
     wait_for_prompt(&h, &pane_id);
-    if let Err(error) = h.send_keys(&pane_id, &["ctrl+c"]) {
+    if let Err(error) = h.send_keys(&pane_id, &[dockcmd::CLEAR_LINE_KEY]) {
         let restore_result = ensure_reusable_metadata(
             &h,
             &anchor_workspace_id,
@@ -1098,10 +1105,49 @@ pub fn run_dock(args: &[String]) -> Result<()> {
         )?;
         return Ok(());
     }
+    // A launch that left the shell at an idle prompt never took: the line was
+    // lost, or the tower ended at once. Marked unsubmitted again, the same
+    // shell is the next retry's place — without this every retry built a new
+    // tab, and the dock gathered empty shells (four in one night on Windows).
+    if launch_left_idle_shell(&h, &pane_id, Path::new(&executable)) {
+        ensure_reusable_metadata(
+            &h,
+            &anchor_workspace_id,
+            coordination_generation,
+            false,
+            &pane_id,
+            &terminal_id,
+        )?;
+        clear_starting_lease_confirmed(&h, &terminal_id, lease_generation, &lease_value)?;
+        return Err(format!(
+            "sent the tower to {pane_id}, but it did not start within 5s — its shell is idle, so the next try uses it again"
+        )
+        .into());
+    }
     Err(
         format!("sent the tower to {pane_id}, but it did not start within 5s — look at that pane")
             .into(),
     )
+}
+
+/// Whether the launch just sent to `pane_id` left its shell idle: no tower
+/// under it, and nothing still on its way. Windows reports the shell as the
+/// pane's foreground however busy it is, so there the screen decides — a
+/// fresh prompt as its last line, where a line still starting would show the
+/// command itself.
+fn launch_left_idle_shell(h: &herdrx::Herdr, pane_id: &str, executable: &Path) -> bool {
+    let Ok(info) = h.process_info(pane_id) else {
+        return false;
+    };
+    if tower_cli::dockcmd::tower_observed(&info, executable) != Some(false) {
+        return false;
+    }
+    if cfg!(windows) {
+        h.read(pane_id, herdrx::ReadSource::Visible, 50)
+            .is_ok_and(|text| tower_cli::dockcmd::shows_shell_prompt(&text))
+    } else {
+        process_info_has_idle_foreground_shell(&info)
+    }
 }
 
 /// A coordination handoff is success for an interactive one-shot `dock`, but
@@ -2483,15 +2529,18 @@ fn pin_workspace(h: &herdrx::Herdr, workspace_id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Waits, a little, for `pane_id` to show anything at all — on Windows, the
-/// shell's prompt. Past the wait the launch goes ahead as before.
+/// Waits, a little, for `pane_id` to show the shell's prompt — not just any
+/// text: a banner or a profile's output can come before it, and keys typed
+/// then may not reach the line editor. Past the wait the launch goes ahead as
+/// before: a prompt [`shows_shell_prompt`](tower_cli::dockcmd::shows_shell_prompt)
+/// does not know costs the wait, never the launch.
 #[cfg(windows)]
 fn wait_for_prompt(h: &herdrx::Herdr, pane_id: &str) {
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < until {
         let shown = h
             .read(pane_id, herdrx::ReadSource::Visible, 50)
-            .is_ok_and(|text| !text.trim().is_empty());
+            .is_ok_and(|text| tower_cli::dockcmd::shows_shell_prompt(&text));
         if shown {
             return;
         }
