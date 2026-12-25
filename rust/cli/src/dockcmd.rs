@@ -1554,6 +1554,23 @@ pub fn is_held_in(server_dirs: &[PathBuf], terminal_id: &str) -> bool {
     server_dirs.iter().any(|d| is_held(d, terminal_id))
 }
 
+/// The key that clears a shell's edit line before the launch is typed. Ctrl+C
+/// on Windows is a console signal, delivered apart from the keys that follow
+/// it, so a late one could discard the launch line itself; Esc there is
+/// PSReadLine's RevertLine, read in order with the rest.
+pub const CLEAR_LINE_KEY: &str = if cfg!(windows) { "esc" } else { "ctrl+c" };
+
+/// Whether a pane's screen ends at a shell prompt: its last non-blank line
+/// ends with a prompt's last character — `>` as PowerShell's `PS C:\path>`
+/// and cmd's `C:\path>` do, or `❯`, `$`, `#`, `%` as common custom prompts do.
+pub fn shows_shell_prompt(screen: &str) -> bool {
+    screen
+        .lines()
+        .map(str::trim_end)
+        .rfind(|line| !line.is_empty())
+        .is_some_and(|line| line.ends_with(['>', '❯', '$', '#', '%']))
+}
+
 /// Waits for a launched tower to publish evidence that initialization finished.
 ///
 /// An early process observation or lifetime flock is not enough: both precede
@@ -1700,6 +1717,33 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+
+    /// A launch is typed only once the shell's prompt is up, and a launch
+    /// that left one behind never took. The screens are the ones a new
+    /// PowerShell pane showed on dragonfly: blank until its profile ran, then
+    /// the prompt; a line still starting ends with the command, not `>`.
+    #[test]
+    fn a_shell_prompt_is_the_last_line_ending_in_a_chevron() {
+        assert!(!shows_shell_prompt(""));
+        assert!(!shows_shell_prompt("\n   \n"));
+        assert!(shows_shell_prompt("PS C:\\Users\\someone>"));
+        assert!(shows_shell_prompt("PS C:\\Users\\someone> \n\n  \n"));
+        assert!(shows_shell_prompt("C:\\work>"));
+        assert!(shows_shell_prompt("~\\work on main ❯"));
+        assert!(shows_shell_prompt("someone@box:~$ "));
+        assert!(shows_shell_prompt("PS O:\\proj> echo hi\nhi\nPS O:\\proj>"));
+        assert!(!shows_shell_prompt(
+            "PS C:\\Users\\someone> $env:HERDR_TOWER_DOCK='1'; & 'C:\\bin\\herdr-tower.exe'"
+        ));
+        assert!(!shows_shell_prompt("herdr-tower v0.61.21  no sessions"));
+    }
+
+    /// Ctrl+C is a console signal on Windows, handled apart from the keys
+    /// after it; the line is cleared there with Esc, PSReadLine's RevertLine.
+    #[test]
+    fn the_line_is_cleared_with_a_key_read_in_order() {
+        assert_eq!(CLEAR_LINE_KEY, if cfg!(windows) { "esc" } else { "ctrl+c" });
+    }
 
     /// Waits for a just-released lock to be seen as released, and returns
     /// what `probe` got once it was.
